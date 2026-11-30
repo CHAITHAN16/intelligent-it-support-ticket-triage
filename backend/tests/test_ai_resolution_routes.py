@@ -15,10 +15,15 @@ from database import get_db
 from main import app
 from models import (
     AIResolutionConversation,
+    AIResolutionEscalation,
     AIResolutionMessage,
+    AssignmentSource,
     Base,
     KnowledgeBaseArticle,
+    Team,
+    TeamMember,
     Ticket,
+    TicketAssignment,
     TicketPriority,
     TicketStatus,
     TicketStatusHistory,
@@ -37,7 +42,13 @@ def resolution_session():
     )
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()
-    next_ids = {AIResolutionConversation: 1, AIResolutionMessage: 1, TicketStatusHistory: 1}
+    next_ids = {
+        AIResolutionConversation: 1,
+        AIResolutionEscalation: 1,
+        AIResolutionMessage: 1,
+        TicketStatusHistory: 1,
+        TicketAssignment: 2,
+    }
 
     def assign_identity_ids(db_session, _flush_context, _instances):
         for value in db_session.new:
@@ -51,6 +62,12 @@ def resolution_session():
         [
             User(id=1, name="Employee", email="employee@test.local", role=UserRole.EMPLOYEE),
             User(id=2, name="Other Employee", email="other@test.local", role=UserRole.EMPLOYEE),
+            User(id=3, name="Assigned Agent", email="agent@test.local", role=UserRole.SUPPORT_AGENT),
+            User(id=4, name="Other Team Agent", email="other-agent@test.local", role=UserRole.SUPPORT_AGENT),
+            Team(id=1, name="Network Infrastructure"),
+            Team(id=2, name="Security Operations"),
+            TeamMember(team_id=1, user_id=3, member_role=UserRole.SUPPORT_AGENT),
+            TeamMember(team_id=2, user_id=4, member_role=UserRole.SUPPORT_AGENT),
             KnowledgeBaseArticle(
                 id=1,
                 title="Approved application login steps",
@@ -68,6 +85,7 @@ def resolution_session():
                 priority=TicketPriority.MEDIUM,
                 status=TicketStatus.NEW,
                 creator_id=1,
+                assigned_team_id=1,
                 ai_predicted_category="Software",
                 ai_confidence=0.82,
                 ai_classification_confidence=0.82,
@@ -78,6 +96,13 @@ def resolution_session():
                 solution_confidence=0.80,
                 created_at=now,
                 updated_at=now,
+            ),
+            TicketAssignment(
+                id=1,
+                ticket_id=1,
+                team_id=1,
+                source=AssignmentSource.AI,
+                routing_reason="AI routed ticket to Network Infrastructure",
             ),
         ]
     )
@@ -226,6 +251,98 @@ def test_basic_assistance_can_be_escalated_to_assigned_team(
     assert response.status_code == 200
     assert response.json()["status"] == "ESCALATED"
     assert response.json()["escalation_reason"] == "EMPLOYEE_REQUESTED_HUMAN_SUPPORT"
+    assert response.json()["escalation_status"] == "OPEN"
+    assert response.json()["escalation_source"] == "EMPLOYEE"
+    escalation = resolution_session.query(AIResolutionEscalation).one()
+    assert escalation.ticket_id == 1
+    assert escalation.conversation_id == 1
+    assert escalation.requested_by_employee_id == 1
+    assert escalation.reason == "EMPLOYEE_REQUESTED_HUMAN_SUPPORT"
+    assert escalation.status == "OPEN"
+    assert escalation.created_at is not None
+    assert response.json()["escalation_requested_at"] == escalation.created_at.isoformat()
+    ticket = resolution_session.get(Ticket, 1)
+    assert ticket.status == TicketStatus.NEW
+    assert ticket.assigned_team_id == 1
+    assert ticket.assigned_agent_id is None
+    assert resolution_session.query(TicketAssignment).count() == 1
+    assert resolution_session.query(AIResolutionMessage).count() == 1
+
+    duplicate = resolution_client.post("/api/tickets/1/ai-resolution/escalate")
+    assert duplicate.status_code == 200
+    assert duplicate.json()["status"] == "ESCALATED"
+    assert resolution_session.query(AIResolutionEscalation).count() == 1
+
+
+def test_escalation_rejects_another_employee_and_resolved_tickets(resolution_client, resolution_session):
+    resolution_session.get(Ticket, 1).ai_classification_confidence = 0.1
+    resolution_session.commit()
+    resolution_client.post("/api/tickets/1/ai-resolution/start")
+
+    app.dependency_overrides[get_current_user] = lambda: resolution_session.get(User, 2)
+    unauthorized = resolution_client.post("/api/tickets/1/ai-resolution/escalate")
+    assert unauthorized.status_code == 403
+    assert resolution_session.query(AIResolutionEscalation).count() == 0
+
+    app.dependency_overrides[get_current_user] = lambda: resolution_session.get(User, 1)
+    ticket = resolution_session.get(Ticket, 1)
+    ticket.status = TicketStatus.RESOLVED
+    ticket.resolved_at = datetime.now(timezone.utc)
+    resolution_session.commit()
+    resolved = resolution_client.post("/api/tickets/1/ai-resolution/escalate")
+    assert resolved.status_code == 409
+    assert resolution_session.query(AIResolutionEscalation).count() == 0
+
+
+def test_escalation_requires_an_existing_active_conversation(resolution_client, resolution_session):
+    response = resolution_client.post("/api/tickets/1/ai-resolution/escalate")
+    assert response.status_code == 409
+    assert resolution_session.query(AIResolutionEscalation).count() == 0
+
+
+def test_escalation_is_visible_only_to_authorized_team_agents(resolution_client, resolution_session):
+    resolution_session.get(Ticket, 1).ai_classification_confidence = 0.1
+    resolution_session.commit()
+    resolution_client.post("/api/tickets/1/ai-resolution/start")
+    assert resolution_client.post("/api/tickets/1/ai-resolution/escalate").status_code == 200
+
+    app.dependency_overrides[get_current_user] = lambda: resolution_session.get(User, 3)
+    visible_ticket = resolution_client.get("/api/tickets/1")
+    assert visible_ticket.status_code == 200
+    assert visible_ticket.json()["ai_escalation_status"] == "OPEN"
+    events = resolution_client.get("/api/tickets/1/ai-resolution/escalations")
+    assert events.status_code == 200
+    assert events.json()[0]["requested_by_employee_id"] == 1
+    assert events.json()[0]["requested_by_employee_name"] == "Employee"
+    assert len(resolution_client.get("/api/tickets").json()) == 1
+
+    app.dependency_overrides[get_current_user] = lambda: resolution_session.get(User, 4)
+    assert resolution_client.get("/api/tickets/1").status_code == 403
+    assert resolution_client.get("/api/tickets/1/ai-resolution/escalations").status_code == 403
+    assert resolution_client.get("/api/tickets").json() == []
+
+
+def test_agent_assignment_takes_ownership_of_escalation(resolution_client, resolution_session):
+    resolution_session.get(Ticket, 1).ai_classification_confidence = 0.1
+    resolution_session.commit()
+    resolution_client.post("/api/tickets/1/ai-resolution/start")
+    resolution_client.post("/api/tickets/1/ai-resolution/escalate")
+
+    app.dependency_overrides[get_current_user] = lambda: resolution_session.get(User, 3)
+    response = resolution_client.patch(
+        "/api/tickets/1",
+        json={"assigned_agent_id": 3, "assignment_reason": "Taking ownership of AI escalation"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["assigned_team_id"] == 1
+    assert response.json()["assigned_agent_id"] == 3
+    assert response.json()["ai_escalation_status"] == "OWNED"
+    assert resolution_session.get(Ticket, 1).status == TicketStatus.NEW
+    assert resolution_session.query(TicketAssignment).count() == 2
+    assert resolution_session.query(TicketAssignment).order_by(TicketAssignment.id).first().unassigned_at is not None
+    event = resolution_session.query(AIResolutionEscalation).one()
+    assert event.status == "OWNED"
 
 
 def test_employee_reply_is_persisted_and_sent_for_follow_up(

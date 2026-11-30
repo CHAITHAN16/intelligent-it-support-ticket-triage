@@ -5,12 +5,14 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from auth import get_current_user
 from database import get_db
 from models import (
     AIResolutionConversation,
+    AIResolutionEscalation,
     AIResolutionMessage,
     KnowledgeBaseArticle,
     Ticket,
@@ -21,6 +23,7 @@ from models import (
 )
 from routers.tickets import _require_ticket_access
 from schemas.ai_resolution import (
+    AIResolutionEscalationResponse,
     AIResolutionConfirmRequest,
     AIResolutionMessageCreate,
     AIResolutionResponse,
@@ -101,6 +104,16 @@ def _response(
             .where(AIResolutionMessage.conversation_id == conversation.id)
             .order_by(AIResolutionMessage.created_at.asc(), AIResolutionMessage.id.asc())
         ).all()
+    escalation = (
+        db.scalar(
+            select(AIResolutionEscalation)
+            .where(AIResolutionEscalation.conversation_id == conversation.id)
+            .order_by(AIResolutionEscalation.created_at.desc(), AIResolutionEscalation.id.desc())
+        )
+        if conversation is not None
+        else None
+    )
+    assigned_agent = db.get(User, ticket.assigned_agent_id) if ticket.assigned_agent_id is not None else None
     basic_context = (
         BasicAssistanceService.build_context(ticket, article, messages).as_dict()
         if not decision.eligible
@@ -119,6 +132,14 @@ def _response(
         classification_confidence=decision.classification_confidence,
         knowledge_match_confidence=decision.knowledge_match_confidence,
         assigned_team_name=ticket.assigned_team_name,
+        assigned_agent_id=ticket.assigned_agent_id,
+        assigned_agent_name=assigned_agent.name if assigned_agent is not None else None,
+        escalation_status=escalation.status if escalation is not None else None,
+        escalation_source=escalation.source if escalation is not None else None,
+        escalation_requested_at=escalation.created_at if escalation is not None else None,
+        escalation_requested_by_employee_id=(
+            escalation.requested_by_employee_id if escalation is not None else None
+        ),
         messages=messages,
         basic_context=basic_context,
     )
@@ -129,7 +150,31 @@ def _persist_escalation(
     conversation: AIResolutionConversation,
     reason: str,
     db: Session,
+    *,
+    requested_by_employee_id: int | None = None,
+    source: str = "SYSTEM",
 ) -> AIResolutionResponse:
+    conversation = db.scalar(
+        select(AIResolutionConversation)
+        .where(AIResolutionConversation.id == conversation.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ) or conversation
+    existing = db.scalar(
+        select(AIResolutionEscalation).where(AIResolutionEscalation.conversation_id == conversation.id)
+    )
+    if existing is not None:
+        return _response(ticket, conversation, db)
+    db.add(
+        AIResolutionEscalation(
+            ticket_id=ticket.id,
+            conversation_id=conversation.id,
+            requested_by_employee_id=requested_by_employee_id,
+            source=source,
+            reason=reason,
+            status="OWNED" if ticket.assigned_agent_id is not None else "OPEN",
+        )
+    )
     conversation.status = "ESCALATED"
     conversation.escalation_reason = reason
     conversation.updated_at = datetime.now(timezone.utc)
@@ -351,9 +396,90 @@ def escalate_ai_resolution(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AIResolutionResponse:
-    ticket = _require_ticket(ticket_id, db, current_user, employee_action=True)
+    ticket = db.scalar(select(Ticket).where(Ticket.id == ticket_id).with_for_update(of=Ticket))
+    if ticket is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    _require_ticket_access(ticket, current_user, db)
+    if current_user.role != UserRole.EMPLOYEE or ticket.creator_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Only the ticket's employee can use AI resolution actions")
     _require_unresolved_ticket(ticket)
-    conversation = _find_conversation(ticket_id, db)
-    if conversation is None or conversation.status != "ACTIVE":
+    if ticket.assigned_team_id is None:
+        raise HTTPException(status_code=409, detail="This ticket must be assigned to a support team before human handoff")
+    conversation = db.scalar(
+        select(AIResolutionConversation)
+        .where(AIResolutionConversation.ticket_id == ticket_id)
+        .with_for_update()
+    )
+    if conversation is None:
         raise HTTPException(status_code=409, detail="This AI conversation is not active")
-    return _persist_escalation(ticket, conversation, "EMPLOYEE_REQUESTED_HUMAN_SUPPORT", db)
+    existing = db.scalar(
+        select(AIResolutionEscalation).where(AIResolutionEscalation.conversation_id == conversation.id)
+    )
+    if conversation.status == "ESCALATED" and existing is not None:
+        return _response(ticket, conversation, db)
+    if conversation.status != "ACTIVE":
+        raise HTTPException(status_code=409, detail="This AI conversation is not active")
+    try:
+        return _persist_escalation(
+            ticket,
+            conversation,
+            "EMPLOYEE_REQUESTED_HUMAN_SUPPORT",
+            db,
+            requested_by_employee_id=current_user.id,
+            source="EMPLOYEE",
+        )
+    except IntegrityError:
+        # The unique conversation constraint makes retries/concurrent posts idempotent.
+        db.rollback()
+        ticket = db.get(Ticket, ticket_id)
+        conversation = _find_conversation(ticket_id, db)
+        existing = (
+            db.scalar(
+                select(AIResolutionEscalation).where(AIResolutionEscalation.conversation_id == conversation.id)
+            )
+            if conversation is not None
+            else None
+        )
+        if ticket is not None and conversation is not None and existing is not None:
+            _require_unresolved_ticket(ticket)
+            return _response(ticket, conversation, db)
+        raise HTTPException(status_code=409, detail="The conversation could not be escalated")
+
+
+@router.get(
+    "/{ticket_id}/ai-resolution/escalations",
+    response_model=list[AIResolutionEscalationResponse],
+)
+def get_ai_resolution_escalations(
+    ticket_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[AIResolutionEscalationResponse]:
+    ticket = _require_ticket(ticket_id, db, current_user, employee_action=False)
+    if current_user.role not in {UserRole.SUPPORT_AGENT, UserRole.ADMIN}:
+        raise HTTPException(status_code=403, detail="Only authorized support agents can view escalation history")
+    rows = db.scalars(
+        select(AIResolutionEscalation)
+        .where(AIResolutionEscalation.ticket_id == ticket.id)
+        .order_by(AIResolutionEscalation.created_at.asc(), AIResolutionEscalation.id.asc())
+    ).all()
+    return [
+        AIResolutionEscalationResponse(
+            id=row.id,
+            ticket_id=row.ticket_id,
+            conversation_id=row.conversation_id,
+            requested_by_employee_id=row.requested_by_employee_id,
+            requested_by_employee_name=(
+                db.get(User, row.requested_by_employee_id).name
+                if row.requested_by_employee_id is not None
+                and db.get(User, row.requested_by_employee_id) is not None
+                else None
+            ),
+            source=row.source,
+            reason=row.reason,
+            status=row.status,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+        for row in rows
+    ]

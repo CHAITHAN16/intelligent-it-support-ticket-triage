@@ -76,6 +76,11 @@ export type TicketResponse = {
   assigned_team_id?: number | null;
   assigned_agent_id?: number | null;
   assigned_team_name?: string | null;
+  ai_escalation_status?: "OPEN" | "OWNED" | null;
+  ai_escalation_reason?: string | null;
+  ai_escalation_requested_at?: string | null;
+  ai_escalation_requested_by_employee_id?: number | null;
+  ai_escalation_requested_by_employee_name?: string | null;
   assigned_team?: { name?: string | null } | null;
 };
 
@@ -272,8 +277,27 @@ export type AIResolutionResponse = {
   classification_confidence: number | null;
   knowledge_match_confidence: number | null;
   assigned_team_name: string | null;
+  assigned_agent_id: number | null;
+  assigned_agent_name: string | null;
+  escalation_status: "OPEN" | "OWNED" | null;
+  escalation_source: "EMPLOYEE" | "SYSTEM" | null;
+  escalation_requested_at: string | null;
+  escalation_requested_by_employee_id: number | null;
   messages: AIResolutionMessage[];
   basic_context: AIResolutionContext | null;
+};
+
+export type AIResolutionEscalation = {
+  id: number;
+  ticket_id: number;
+  conversation_id: number;
+  requested_by_employee_id: number | null;
+  requested_by_employee_name: string | null;
+  source: "EMPLOYEE" | "SYSTEM";
+  reason: string;
+  status: "OPEN" | "OWNED";
+  created_at: string;
+  updated_at: string;
 };
 
 type ApiErrorPayload = {
@@ -486,4 +510,8 @@ export async function confirmAIResolution(ticketId: number): Promise<AIResolutio
 
 export async function escalateAIResolution(ticketId: number): Promise<AIResolutionResponse> {
   return request<AIResolutionResponse>(`/tickets/${ticketId}/ai-resolution/escalate`, { method: "POST" });
+}
+
+export async function getAIResolutionEscalations(ticketId: number): Promise<AIResolutionEscalation[]> {
+  return request<AIResolutionEscalation[]>(`/tickets/${ticketId}/ai-resolution/escalations`);
 }

@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 from database import get_db
 from auth import get_current_user
 from main import app
-from models import Base, Team, Ticket, TicketPriority, TicketStatus, User, UserRole
+from models import AIResolutionConversation, AIResolutionEscalation, Base, Team, Ticket, TicketPriority, TicketStatus, User, UserRole
 from routers.teams import list_team_tickets
 
 
@@ -165,6 +165,39 @@ def test_filters_are_applied(client):
     assert filtered[0]["assigned_agent_id"] is None
     assert [ticket["id"] for ticket in client.get("/api/teams/1/tickets?priority=LOW").json()] == [2]
     assert [ticket["id"] for ticket in client.get("/api/teams/1/tickets?category=Network").json()] == [2, 1]
+
+
+def test_team_queue_includes_handoff_state(client, database_session):
+    conversation = AIResolutionConversation(
+        id=1,
+        ticket_id=1,
+        status="ESCALATED",
+        escalation_reason="AI_PROVIDER_UNAVAILABLE",
+    )
+    database_session.add(conversation)
+    database_session.flush()
+    database_session.add(
+        AIResolutionEscalation(
+            id=1,
+            ticket_id=1,
+            conversation_id=1,
+            requested_by_employee_id=None,
+            source="SYSTEM",
+            reason="AI_PROVIDER_UNAVAILABLE",
+            status="OPEN",
+        )
+    )
+    database_session.commit()
+
+    response = client.get("/api/teams/1/tickets")
+    assert response.status_code == 200
+    ticket = next(value for value in response.json() if value["id"] == 1)
+    assert ticket["ai_escalation_status"] == "OPEN"
+    assert ticket["ai_escalation_reason"] == "AI_PROVIDER_UNAVAILABLE"
+    assert ticket["ai_escalation_requested_at"] is not None
+    database_session.query(AIResolutionEscalation).filter_by(id=1).delete()
+    database_session.query(AIResolutionConversation).filter_by(id=1).delete()
+    database_session.commit()
 
 
 @pytest.mark.parametrize(

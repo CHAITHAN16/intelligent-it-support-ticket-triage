@@ -9,6 +9,7 @@ from auth import get_current_user, require_agent
 from models import Team, TeamMember, Ticket, TicketPriority, TicketStatus, User, UserRole
 from schemas.teams import TeamAgentMembershipResponse, TeamAgentResponse, TeamResponse
 from schemas.tickets import TicketResponse
+from routers.tickets import _ticket_response
 
 
 router = APIRouter(prefix="/api/teams", tags=["teams"])
@@ -95,7 +96,7 @@ def list_team_tickets(
     sort: SortOrder = Query(default="newest"),
     current_user: User | None = Depends(require_agent),
     db: Session = Depends(get_db),
-) -> list[Ticket]:
+) -> list[TicketResponse]:
     if isinstance(current_user, User) and current_user.role == UserRole.EMPLOYEE:
         raise HTTPException(status_code=403, detail="Insufficient permissions")
     if isinstance(current_user, User) and current_user.role != UserRole.ADMIN and db.scalar(
@@ -128,4 +129,4 @@ def list_team_tickets(
     else:
         statement = statement.order_by(Ticket.created_at.desc())
 
-    return list(db.scalars(statement).all())
+    return [_ticket_response(ticket, db) for ticket in db.scalars(statement).all()]

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from auth import get_current_user, require_agent
-from models import AssignmentSource, KnowledgeBaseArticle, Team, TeamMember, Ticket, TicketAssignment, TicketFieldHistory, TicketPriority, TicketStatus, TicketStatusHistory, User, UserRole
+from models import AIResolutionEscalation, AssignmentSource, KnowledgeBaseArticle, Team, TeamMember, Ticket, TicketAssignment, TicketFieldHistory, TicketPriority, TicketStatus, TicketStatusHistory, User, UserRole
 from services.knowledge_base_service import HIGH_CONFIDENCE_THRESHOLD, LOW_CONFIDENCE_THRESHOLD
 from schemas.tickets import TicketCreate, TicketResponse, TicketUpdateRequest
 from tasks.ticket_tasks import process_ticket
@@ -26,6 +26,16 @@ def _ticket_response(ticket: Ticket, db: Session) -> TicketResponse:
     solution_status = "NO_MATCH" if low_confidence_match else ticket.solution_status
     article_id = None if low_confidence_match else ticket.knowledge_article_id
     article = db.get(KnowledgeBaseArticle, article_id) if article_id else None
+    escalation = db.scalar(
+        select(AIResolutionEscalation)
+        .where(AIResolutionEscalation.ticket_id == ticket.id)
+        .order_by(AIResolutionEscalation.created_at.desc(), AIResolutionEscalation.id.desc())
+    )
+    escalation_requester = (
+        db.get(User, escalation.requested_by_employee_id)
+        if escalation is not None and escalation.requested_by_employee_id is not None
+        else None
+    )
     confidence_level = (
         "HIGH" if confidence is not None and confidence >= HIGH_CONFIDENCE_THRESHOLD
         else "MEDIUM" if confidence is not None and confidence >= LOW_CONFIDENCE_THRESHOLD and solution_status == "MATCHED"
@@ -39,6 +49,15 @@ def _ticket_response(ticket: Ticket, db: Session) -> TicketResponse:
         "knowledge_article_title": article.title if article is not None else None,
         "solution_source": f"Prototype curated knowledge base: {article.title}" if article is not None else None,
         "solution_confidence_level": confidence_level,
+        "ai_escalation_status": escalation.status if escalation is not None else None,
+        "ai_escalation_reason": escalation.reason if escalation is not None else None,
+        "ai_escalation_requested_at": escalation.created_at if escalation is not None else None,
+        "ai_escalation_requested_by_employee_id": (
+            escalation.requested_by_employee_id if escalation is not None else None
+        ),
+        "ai_escalation_requested_by_employee_name": (
+            escalation_requester.name if escalation_requester is not None else None
+        ),
     })
 
 
@@ -225,6 +244,14 @@ def update_ticket(
             ticket.assigned_team_id = target_team_id
             ticket.assigned_team = team
             ticket.assigned_agent_id = target_agent_id
+            escalation = db.scalar(
+                select(AIResolutionEscalation)
+                .where(AIResolutionEscalation.ticket_id == ticket.id)
+                .with_for_update()
+            )
+            if escalation is not None:
+                escalation.status = "OWNED" if target_agent_id is not None else "OPEN"
+                escalation.updated_at = now
 
         for field, value in updates.items():
             old_value = getattr(ticket, field)

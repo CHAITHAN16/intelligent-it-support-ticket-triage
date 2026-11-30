@@ -51,6 +51,15 @@ export function AIResolutionPanel({ ticket, resolutionSummary, onResolved }: AIR
     };
   }, [ticketId]);
 
+  useEffect(() => {
+    if (resolution?.status !== "ESCALATED") return;
+    const refreshOwnership = () => {
+      void getAIResolution(ticketId).then(setResolution).catch(() => undefined);
+    };
+    const interval = window.setInterval(refreshOwnership, 20_000);
+    return () => window.clearInterval(interval);
+  }, [ticketId, resolution?.status]);
+
   async function runAction(action: () => Promise<AIResolutionResponse>): Promise<boolean> {
     setIsSubmitting(true);
     setError(null);
@@ -179,7 +188,14 @@ export function AIResolutionPanel({ ticket, resolutionSummary, onResolved }: AIR
             </>
           )}
 
-          {resolution.status === "ESCALATED" && <EscalationNotice reason={resolution.escalation_reason} team={resolution.assigned_team_name} />}
+          {resolution.status === "ESCALATED" && <EscalationNotice
+            reason={resolution.escalation_reason}
+            source={resolution.escalation_source}
+            requestedAt={resolution.escalation_requested_at}
+            assignedAgentId={resolution.assigned_agent_id}
+            assignedAgentName={resolution.assigned_agent_name}
+            team={resolution.assigned_team_name}
+          />}
           {resolution.status === "RESOLVED" && ticket.status !== "RESOLVED" && ticket.status !== "CLOSED" && (
             <p role="status" className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm leading-6 text-emerald-900">
               You confirmed that the issue is fixed. The ticket is marked resolved.
@@ -191,8 +207,20 @@ export function AIResolutionPanel({ ticket, resolutionSummary, onResolved }: AIR
   );
 }
 
-function EscalationNotice({ reason, team }: { reason: string | null; team: string | null }) {
-  const message = reason === "SECURITY_SENSITIVE"
+function EscalationNotice({ reason, source, requestedAt, assignedAgentId, assignedAgentName, team }: {
+  reason: string | null;
+  source: "EMPLOYEE" | "SYSTEM" | null;
+  requestedAt: string | null;
+  assignedAgentId: number | null;
+  assignedAgentName: string | null;
+  team: string | null;
+}) {
+  const employeeRequested = reason === "EMPLOYEE_REQUESTED_HUMAN_SUPPORT" && source === "EMPLOYEE";
+  const message = employeeRequested && requestedAt && assignedAgentId !== null
+    ? `An agent has taken ownership${assignedAgentName ? `: ${assignedAgentName}` : ""}.`
+    : employeeRequested && requestedAt
+      ? `Escalation request recorded. Awaiting human support${team ? ` from ${team}` : ""}.`
+      : reason === "SECURITY_SENSITIVE"
     ? "This issue needs a support specialist and will not be handled by automated troubleshooting."
     : reason === "HARDWARE_REPAIR"
       ? "Hardware repair requires a support specialist."
@@ -205,12 +233,13 @@ function EscalationNotice({ reason, team }: { reason: string | null; team: strin
             : reason === "AI_CONFIGURATION_INVALID"
               ? "Automated troubleshooting is not configured correctly. Your ticket remains with the support team."
             : reason === "EMPLOYEE_REQUESTED_HUMAN_SUPPORT"
-              ? "Your request has been handed back to the support team."
+              ? "This conversation is marked for human support. Contact your assigned support team to confirm the handoff."
               : "This issue should be handled by your support team.";
 
   return (
     <p role="status" className="mt-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-950">
-      {message} {team ? `Assigned team: ${team}.` : "Your assigned IT team can help."}
+      {message}{!employeeRequested && (team ? ` Assigned team: ${team}.` : " Your assigned IT team can help.")}
+      {employeeRequested && requestedAt && <time dateTime={requestedAt} className="mt-1 block text-xs text-amber-800">Requested {formatDate(requestedAt)}</time>}
     </p>
   );
 }

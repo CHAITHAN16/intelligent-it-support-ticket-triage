@@ -94,6 +94,11 @@ class TicketResponse(BaseModel):
     knowledge_article_title: str | None = None
     solution_confidence: float | None = None
     solution_source: str | None = None
+    ai_escalation_status: str | None = None
+    ai_escalation_reason: str | None = None
+    ai_escalation_requested_at: datetime | None = None
+    ai_escalation_requested_by_employee_id: int | None = None
+    ai_escalation_requested_by_employee_name: str | None = None
 
 
 class TicketAssignmentResponse(BaseModel):

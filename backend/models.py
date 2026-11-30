@@ -361,6 +361,35 @@ class AIResolutionConversation(Base):
     )
 
 
+class AIResolutionEscalation(Base):
+    __tablename__ = "ai_resolution_escalations"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    ticket_id: Mapped[int] = mapped_column(ForeignKey("tickets.id", ondelete="CASCADE"), nullable=False)
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("ai_resolution_conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    requested_by_employee_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    source: Mapped[str] = mapped_column(String(20), nullable=False)
+    reason: Mapped[str] = mapped_column(String(80), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="OPEN", server_default="OPEN")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("conversation_id", name="uq_ai_resolution_escalations_conversation"),
+        CheckConstraint("source IN ('EMPLOYEE', 'SYSTEM')", name="chk_ai_resolution_escalation_source"),
+        CheckConstraint(
+            "(source = 'EMPLOYEE' AND requested_by_employee_id IS NOT NULL) OR "
+            "(source = 'SYSTEM' AND requested_by_employee_id IS NULL)",
+            name="chk_ai_resolution_escalation_requester",
+        ),
+        CheckConstraint("status IN ('OPEN', 'OWNED')", name="chk_ai_resolution_escalation_status"),
+        Index("idx_ai_resolution_escalations_ticket", "ticket_id", "created_at"),
+        Index("idx_ai_resolution_escalations_status", "status", "created_at"),
+    )
+
+
 class AIResolutionMessage(Base):
     __tablename__ = "ai_resolution_messages"
 

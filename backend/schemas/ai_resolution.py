@@ -41,6 +41,21 @@ class AIResolutionContextResponse(BaseModel):
     next_recommended_question: str
 
 
+class AIResolutionEscalationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    ticket_id: int
+    conversation_id: int
+    requested_by_employee_id: int | None
+    requested_by_employee_name: str | None = None
+    source: Literal["EMPLOYEE", "SYSTEM"]
+    reason: str
+    status: Literal["OPEN", "OWNED"]
+    created_at: datetime
+    updated_at: datetime
+
+
 class AIResolutionResponse(BaseModel):
     mode: Literal["BASIC", "GUIDED"]
     status: str
@@ -50,5 +65,11 @@ class AIResolutionResponse(BaseModel):
     classification_confidence: float | None
     knowledge_match_confidence: float | None
     assigned_team_name: str | None
+    assigned_agent_id: int | None = None
+    assigned_agent_name: str | None = None
+    escalation_status: Literal["OPEN", "OWNED"] | None = None
+    escalation_source: Literal["EMPLOYEE", "SYSTEM"] | None = None
+    escalation_requested_at: datetime | None = None
+    escalation_requested_by_employee_id: int | None = None
     messages: list[AIResolutionMessageResponse]
     basic_context: AIResolutionContextResponse | None = None

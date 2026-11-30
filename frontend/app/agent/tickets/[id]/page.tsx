@@ -11,6 +11,7 @@ import { PriorityBadge, StatusBadge } from "@/components/ticket-badges";
 import { UiIcon } from "@/components/ui-icon";
 import {
   createTicketComment,
+  getAIResolutionEscalations,
   getTeams,
   getTeamAgents,
   getTicket,
@@ -24,6 +25,7 @@ import {
   updateTicket,
   type Team,
   type TeamAgent,
+  type AIResolutionEscalation,
   type TicketAssignmentHistory,
   type TicketComment,
   type TicketFieldHistory,
@@ -52,7 +54,7 @@ const SECTION_ICONS = ["layout-dashboard", "message-circle", "user-check", "cloc
 type TicketActivityEvent = {
   key: string;
   date: string;
-  kind: "status" | "assignment" | "field" | "comment";
+  kind: "status" | "assignment" | "field" | "comment" | "escalation";
   title: string;
   detail: string;
   note?: string | null;
@@ -122,6 +124,7 @@ export default function AgentTicketDetailPage() {
   const [history, setHistory] = useState<TicketStatusHistory[]>([]);
   const [fieldHistory, setFieldHistory] = useState<TicketFieldHistory[]>([]);
   const [assignmentHistory, setAssignmentHistory] = useState<TicketAssignmentHistory[]>([]);
+  const [escalations, setEscalations] = useState<AIResolutionEscalation[]>([]);
   const [predictionEvidence, setPredictionEvidence] = useState<TicketPredictionEvidence[]>([]);
   const [predictionReviews, setPredictionReviews] = useState<TicketPredictionReview[]>([]);
   const [isCommentsLoading, setIsCommentsLoading] = useState(true);
@@ -129,6 +132,8 @@ export default function AgentTicketDetailPage() {
   const [commentsError, setCommentsError] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [escalationError, setEscalationError] = useState<string | null>(null);
+  const [isEscalationLoading, setIsEscalationLoading] = useState(true);
   const [isAuditLoading, setIsAuditLoading] = useState(true);
   const [isEvidenceLoading, setIsEvidenceLoading] = useState(true);
   const [evidenceError, setEvidenceError] = useState<string | null>(null);
@@ -185,6 +190,14 @@ export default function AgentTicketDetailPage() {
     finally { setIsAuditLoading(false); }
   }, [ticketId]);
 
+  const refreshEscalations = useCallback(async () => {
+    setIsEscalationLoading(true);
+    setEscalationError(null);
+    try { setEscalations(await getAIResolutionEscalations(ticketId)); }
+    catch (reason) { setEscalationError(reason instanceof Error ? reason.message : "Escalation history could not be loaded."); }
+    finally { setIsEscalationLoading(false); }
+  }, [ticketId]);
+
   const refreshPredictionEvidence = useCallback(async () => {
     setIsEvidenceLoading(true);
     setEvidenceError(null);
@@ -216,8 +229,8 @@ export default function AgentTicketDetailPage() {
       catch (reason) { if (!cancelled) setError(reason instanceof Error ? reason.message : "Ticket could not be loaded."); }
       finally { if (!cancelled) setIsLoading(false); }
 
-      const [commentsResult, historyResult, teamsResult] = await Promise.allSettled([
-        getTicketComments(ticketId), getTicketHistory(ticketId), getTeams(),
+      const [commentsResult, historyResult, teamsResult, escalationsResult] = await Promise.allSettled([
+        getTicketComments(ticketId), getTicketHistory(ticketId), getTeams(), getAIResolutionEscalations(ticketId),
       ]);
       if (cancelled) return;
       if (commentsResult.status === "fulfilled") setComments(commentsResult.value);
@@ -227,6 +240,9 @@ export default function AgentTicketDetailPage() {
       else setHistoryError(historyResult.reason instanceof Error ? historyResult.reason.message : "Status history could not be loaded.");
       setIsHistoryLoading(false);
       if (teamsResult.status === "fulfilled") setTeams(teamsResult.value);
+      if (escalationsResult.status === "fulfilled") setEscalations(escalationsResult.value);
+      else setEscalationError(escalationsResult.reason instanceof Error ? escalationsResult.reason.message : "Escalation history could not be loaded.");
+      setIsEscalationLoading(false);
       void refreshAuditHistory();
       void refreshPredictionEvidence();
       void refreshSLA();
@@ -308,7 +324,7 @@ export default function AgentTicketDetailPage() {
         ...(assignmentReason.trim() ? { assignment_reason: assignmentReason.trim() } : {}),
       });
       setAssignmentReason("");
-      await Promise.all([refreshTicket(), refreshAuditHistory(), refreshSLA()]);
+      await Promise.all([refreshTicket(), refreshAuditHistory(), refreshSLA(), refreshEscalations()]);
       setAssignmentMessage(selectedAgentId ? "Agent assignment updated." : "Agent unassigned.");
     } catch (reason) { setAssignmentError(reason instanceof Error ? reason.message : "Agent assignment could not be updated."); }
     finally { setIsAssignmentSaving(false); }
@@ -339,7 +355,13 @@ export default function AgentTicketDetailPage() {
       key: `comment-${entry.id}`, date: entry.created_at, kind: "comment" as const,
       title: "Team comment added", detail: `User #${entry.author_id}`, commentId: entry.id,
     })),
-  ].sort((left, right) => Date.parse(right.date) - Date.parse(left.date)), [assignmentHistory, comments, fieldHistory, history, agentName]);
+    ...escalations.map((entry) => ({
+      key: `escalation-${entry.id}`, date: entry.created_at, kind: "escalation" as const,
+      title: entry.source === "EMPLOYEE" ? "Employee requested human support" : "AI routed to human support",
+      detail: `${entry.requested_by_employee_name ?? (entry.requested_by_employee_id === null ? "System" : `Employee #${entry.requested_by_employee_id}`)} · ${entry.reason.replaceAll("_", " ")}`,
+      note: entry.status === "OWNED" && ticket?.assigned_agent_id != null ? `Taken by ${agentName(ticket.assigned_agent_id)}.` : "Awaiting an assigned support agent.",
+    })),
+  ].sort((left, right) => Date.parse(right.date) - Date.parse(left.date)), [assignmentHistory, comments, fieldHistory, history, agentName, ticket, escalations]);
 
   return <AgentShell activeSection={activeSection} selectedTeamName={ticket?.assigned_team_name ?? "Agent workspace"}>
     <div className="mx-auto max-w-[1440px]">
@@ -360,6 +382,7 @@ export default function AgentTicketDetailPage() {
                   <span className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-slate-500"><UiIcon name="ticket" className="h-3.5 w-3.5" />#{ticket.id}</span>
                   <StatusBadge status={ticket.status} compact />
                   <PriorityBadge priority={ticket.priority} />
+                  {ticket.ai_escalation_requested_at && <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${ticket.assigned_agent_id != null ? "bg-emerald-50 text-emerald-800" : "bg-amber-50 text-amber-800"}`}><UiIcon name={ticket.assigned_agent_id != null ? "user-check" : "alert-circle"} className="h-3.5 w-3.5" />{ticket.assigned_agent_id != null ? `Owned by ${agentName(ticket.assigned_agent_id)}` : "Awaiting human support"}</span>}
                 </div>
                 <h1 className="mt-2 break-words text-2xl font-semibold tracking-tight text-slate-950 sm:text-3xl">{ticket.title}</h1>
                 <p className="mt-2 text-xs text-slate-600">{ticket.assigned_team_name ?? "No team assigned"} <span className="px-1 text-slate-300">·</span> {agentName(ticket.assigned_agent_id)}</p>
@@ -500,9 +523,9 @@ export default function AgentTicketDetailPage() {
             </aside>
           </div>
 
-          <Section id="activity" title="Activity" description="Unified chronological status, assignment, comment and audit events." className="mt-5">
-            {isAuditLoading || isHistoryLoading || isCommentsLoading ? <p role="status" className="text-sm text-slate-500">Loading activity…</p>
-              : auditError || historyError || commentsError ? <div role="alert" className="space-y-1 text-sm text-rose-800"><p>{auditError ?? historyError ?? commentsError}</p><button type="button" onClick={() => { void refreshAuditHistory(); void refreshHistory(); void refreshComments(); }} className="font-semibold underline">Retry activity</button></div>
+          <Section id="activity" title="Activity" description="Unified chronological status, assignment, escalation, comment and audit events." className="mt-5">
+            {isAuditLoading || isHistoryLoading || isCommentsLoading || isEscalationLoading ? <p role="status" className="text-sm text-slate-500">Loading activity…</p>
+              : auditError || historyError || commentsError || escalationError ? <div role="alert" className="space-y-1 text-sm text-rose-800"><p>{auditError ?? historyError ?? commentsError ?? escalationError}</p><button type="button" onClick={() => { void refreshAuditHistory(); void refreshHistory(); void refreshComments(); void refreshEscalations(); }} className="font-semibold underline">Retry activity</button></div>
                 : activityEvents.length === 0 ? <p className="text-sm text-slate-500">No activity recorded yet.</p>
                   : <ol className="space-y-4 border-l border-slate-200 pl-4">{activityEvents.map((event) => <li key={event.key} className="relative before:absolute before:-left-[1.32rem] before:top-1 before:h-2.5 before:w-2.5 before:rounded-full before:bg-sky-600 before:ring-4 before:ring-white">
                     <div className="flex flex-wrap items-start justify-between gap-2"><p className="text-sm font-medium text-slate-800">{event.title}</p><time dateTime={event.date} className="text-xs text-slate-500">{formattedDate(event.date)}</time></div>

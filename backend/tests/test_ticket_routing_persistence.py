@@ -37,6 +37,9 @@ class InMemorySession:
     def refresh(self, value):
         pass
 
+    def scalar(self, _statement):
+        return None
+
     def rollback(self):
         self.rollback_called = True
 
@@ -94,6 +97,9 @@ def test_ticket_response_derives_article_fields_without_mutating_ticket():
     article = KnowledgeBaseArticle(id=3, title="VPN guide", summary="Help", category="Network", resolution_steps="Reconnect.", keywords="vpn", active=True)
 
     class ResponseSession:
+        def scalar(self, _statement):
+            return None
+
         def get(self, model, article_id):
             assert model is KnowledgeBaseArticle
             assert article_id == 3
@@ -127,6 +133,9 @@ def test_ticket_response_derives_article_fields_without_mutating_ticket():
 ])
 def test_ticket_response_exposes_safe_confidence_level(confidence, status, suggested_solution, article_id, expected_status, expected_level):
     class ResponseSession:
+        def scalar(self, _statement):
+            return None
+
         def get(self, model, article_id):
             return None
 
@@ -176,6 +185,9 @@ def test_low_confidence_response_does_not_mutate_ticket():
     )
 
     class ResponseSession:
+        def scalar(self, _statement):
+            return None
+
         def get(self, model, article_id):
             raise AssertionError("must not fetch the article for a low-confidence match")
 
